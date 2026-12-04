@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  SettingsIcon,
+  Trash2Icon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { memo } from "react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
@@ -39,6 +45,17 @@ import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ScopedThreadRef } from "@t3tools/contracts";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { readLocalApi } from "../../localApi";
+import { useThreadActions } from "../../hooks/useThreadActions";
+import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
+import { useEnvironments } from "../../state/environments";
+import { useThreadShells } from "../../state/entities";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { stackedThreadToast, toastManager } from "../ui/toast";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -226,10 +243,97 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     select: (location) => isSidebarUtilityPage(location.pathname),
   });
   const pullRequestsSupported = usePullRequestsSupported();
+  const { environments } = useEnvironments();
+  const environmentIds = environments.map((environment) => environment.environmentId);
+  const { snapshots: archivedSnapshots, refresh: refreshArchivedThreads } =
+    useArchivedThreadSnapshots(environmentIds);
+  const threadShells = useThreadShells();
+  const { deleteThread } = useThreadActions();
+  const clearTemporaryData = useAtomCommand(serverEnvironment.clearTemporaryData);
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
     }
+  };
+  const handleClearAll = async () => {
+    closeMobileSidebar();
+    const localApi = readLocalApi();
+    if (!localApi) return;
+
+    // A thread can be both archived and settled; the map keeps it to one delete.
+    const threadTargets = new Map<string, ScopedThreadRef>();
+    for (const { environmentId, snapshot } of archivedSnapshots) {
+      for (const thread of snapshot.threads) {
+        const target = scopeThreadRef(environmentId, thread.id);
+        threadTargets.set(scopedThreadKey(target), target);
+      }
+    }
+    for (const shell of threadShells) {
+      if (shell.settledOverride !== "settled") continue;
+      const target = scopeThreadRef(shell.environmentId, shell.id);
+      threadTargets.set(scopedThreadKey(target), target);
+    }
+    const targets = [...threadTargets.values()];
+    const confirmed = await localApi.dialogs.confirm(
+      [
+        `Delete ${targets.length} archived or settled ${targets.length === 1 ? "thread" : "threads"} and clear temporary data?`,
+        "Their conversation history is permanently deleted. This can't be undone.",
+      ].join("\n"),
+      { variant: "destructive" },
+    );
+    if (!confirmed) return;
+
+    let threadsDeleted = 0;
+    let failures = 0;
+    for (const target of targets) {
+      const result = await deleteThread(target);
+      if (result._tag === "Success") {
+        threadsDeleted++;
+      } else if (!isAtomCommandInterrupted(result)) {
+        failures++;
+      }
+    }
+    refreshArchivedThreads();
+
+    const cleanupTargets = environments.filter(
+      (environment) =>
+        environment.serverConfig?.environment.capabilities.storageCleanupRun === true,
+    );
+    const cleanups = await Promise.all(
+      cleanupTargets.map(async ({ environmentId }) => {
+        const result = await clearTemporaryData({ environmentId, input: {} });
+        if (result._tag === "Success") {
+          return {
+            failed: result.value.counts.failed,
+            removed: result.value.entries.reduce((sum, entry) => sum + (entry.files ?? 0), 0),
+          };
+        }
+        return { failed: isAtomCommandInterrupted(result) ? 0 : 1, removed: 0 };
+      }),
+    );
+    let itemsRemoved = 0;
+    for (const cleanup of cleanups) {
+      failures += cleanup.failed;
+      itemsRemoved += cleanup.removed;
+    }
+
+    if (failures > 0) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Cleanup finished with errors",
+          description: `${threadsDeleted} threads deleted, ${failures} ${failures === 1 ? "step" : "steps"} failed.`,
+        }),
+      );
+      return;
+    }
+    toastManager.add(
+      stackedThreadToast({
+        type: "success",
+        title: "Cleanup complete",
+        description: `${threadsDeleted} ${threadsDeleted === 1 ? "thread" : "threads"} deleted, ${itemsRemoved} temporary ${itemsRemoved === 1 ? "item" : "items"} removed.`,
+      }),
+    );
   };
   const handlePullRequestsClick = () => {
     closeMobileSidebar();
@@ -282,6 +386,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             icon={<ChartNoAxesColumnIcon />}
             label="Usage"
             onClick={handleUsageClick}
+          />
+          <SidebarUtilityItem
+            icon={<Trash2Icon />}
+            label="Clear archived and settled threads and temporary data"
+            onClick={() => void handleClearAll()}
           />
         </>
       )}

@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import * as ServerConfig from "./config.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import { SCAN_CACHE_FILE_NAME } from "./usage/usageScanCache.ts";
 import * as Settings from "./serverSettings.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import { describe, expect, it } from "@effect/vitest";
@@ -120,6 +121,25 @@ describe("storage cleanup reports and local file policies", () => {
         expect(yield* fs.exists(config.logsDir + "/server.log")).toBe(true);
         expect(yield* fs.exists(config.logsDir + "/server.log.1")).toBe(false);
         expect(yield* fs.exists(config.logsDir + "/server.log.2")).toBe(false);
+      }),
+    ),
+  );
+  it.live("manual clear empties caches and artifacts regardless of age, never userdata", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, config } = yield* cleanupFixture();
+        yield* fs.makeDirectory(config.providerStatusCacheDir, { recursive: true });
+        yield* fs.writeFileString(`${config.providerStatusCacheDir}/status.json`, "{}");
+        yield* fs.makeDirectory(config.browserArtifactsDir, { recursive: true });
+        yield* fs.writeFileString(`${config.browserArtifactsDir}/fresh.png`, "capture");
+        const scanCache = `${config.stateDir}/${SCAN_CACHE_FILE_NAME}`;
+        yield* fs.writeFileString(scanCache, "{}");
+        const report = yield* service.clearTemporary;
+        expect(report.trigger).toBe("manual");
+        expect(report.counts).toEqual({ removed: 3, kept: 0, failed: 0 });
+        expect(yield* fs.readDirectory(config.providerStatusCacheDir)).toEqual([]);
+        expect(yield* fs.readDirectory(config.browserArtifactsDir)).toEqual([]);
+        expect(yield* fs.exists(scanCache)).toBe(false);
       }),
     ),
   );

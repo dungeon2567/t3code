@@ -21,6 +21,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerConfig from "./config.ts";
+import { SCAN_CACHE_FILE_NAME } from "./usage/usageScanCache.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -37,6 +38,7 @@ export class StorageCleanup extends Context.Service<
   StorageCleanup,
   {
     readonly runNow: Effect.Effect<StorageCleanupReport, ServerSettingsError>;
+    readonly clearTemporary: Effect.Effect<StorageCleanupReport>;
     readonly latestReport: Effect.Effect<StorageCleanupReport | null>;
     readonly reports: Stream.Stream<StorageCleanupReport | null>;
     readonly drain: Effect.Effect<void>;
@@ -204,6 +206,95 @@ const make = Effect.gen(function* () {
     return yield* Deferred.await(completion);
   });
 
+  // Manual, age-independent: empties the regenerable caches. Never touches userdata.
+  const clearRoot = Effect.fn("StorageCleanup.clearRoot")(function* (root: string) {
+    if (!(yield* fs.exists(root))) return 0;
+    const realRoot = yield* fs.realPath(root);
+    let removed = 0;
+    for (const name of yield* fs.readDirectory(realRoot)) {
+      const target = path.join(realRoot, name);
+      if ((yield* fs.realPath(target)) !== target || !inside(realRoot, target)) continue;
+      yield* fs.remove(target, { recursive: true });
+      removed++;
+    }
+    return removed;
+  });
+  const clearFile = Effect.fn("StorageCleanup.clearFile")(function* (target: string) {
+    if (!(yield* fs.exists(target))) return 0;
+    yield* fs.remove(target);
+    return 1;
+  });
+  const clearTemporary = Effect.gen(function* () {
+    const startedAt = yield* DateTime.now;
+    const entries: StorageCleanupReportEntry[] = [];
+    const targets = [
+      {
+        kind: "caches" as const,
+        run: () => clearRoot(config.providerStatusCacheDir),
+        label: "cache items",
+      },
+      {
+        kind: "caches" as const,
+        run: () => clearFile(path.join(config.stateDir, SCAN_CACHE_FILE_NAME)),
+        label: "usage scan cache file",
+      },
+      {
+        kind: "browser-artifacts" as const,
+        run: () => clearRoot(config.browserArtifactsDir),
+        label: "browser artifacts",
+      },
+    ];
+    for (const target of targets) {
+      yield* target.run().pipe(
+        Effect.map((files) =>
+          entries.push({
+            kind: target.kind,
+            outcome: files > 0 ? "removed" : "kept",
+            reason: files === 0 ? "Nothing to remove" : `Removed ${files} ${target.label}`,
+            path: null,
+            projectPath: null,
+            threadId: null,
+            threadTitle: null,
+            bytes: null,
+            files: files > 0 ? files : null,
+          }),
+        ),
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            entries.push({
+              kind: target.kind,
+              outcome: "failed",
+              reason: cleanupFailureReason(error),
+              path: null,
+              projectPath: null,
+              threadId: null,
+              threadTitle: null,
+              bytes: null,
+              files: null,
+            });
+            yield* Effect.logWarning("temporary data cleanup failed", {
+              kind: target.kind,
+              error,
+            });
+          }),
+        ),
+      );
+    }
+    const counts = { removed: 0, kept: 0, failed: 0 };
+    for (const entry of entries) counts[entry.outcome]++;
+    const report: StorageCleanupReport = {
+      trigger: "manual",
+      startedAt: DateTime.formatIso(startedAt),
+      finishedAt: DateTime.formatIso(yield* DateTime.now),
+      entries,
+      counts,
+      omittedCount: 0,
+      bytesFreed: 0,
+    };
+    yield* SubscriptionRef.set(reportRef, report);
+    return report;
+  });
+
   const start = Effect.fn("StorageCleanup.start")(function* () {
     const changes = yield* settingsService.subscribeChanges;
     let lastSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
@@ -225,6 +316,7 @@ const make = Effect.gen(function* () {
   yield* start();
   return StorageCleanup.of({
     runNow,
+    clearTemporary,
     latestReport: SubscriptionRef.get(reportRef),
     reports: SubscriptionRef.changes(reportRef),
     drain: worker.drain,
